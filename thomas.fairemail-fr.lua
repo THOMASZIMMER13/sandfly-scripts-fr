@@ -1,0 +1,185 @@
+-- FairEmail (eu.faircode.email) pour SandFly.
+-- S'appuie sur les actions d'accessibilité que FairEmail pose sur chaque message :
+-- le message n'a plus besoin d'être ouvert pour agir dessus.
+-- Refuse d'agir si le message visé ne peut pas être identifié avec certitude.
+-- Ne valide jamais une fenêtre de confirmation à ta place.
+
+local manifest = {
+  id = 'thomas.fairemail-fr',
+  name = 'FairEmail : actions',
+  version = '1.2',
+  author = 'Thomas Zimmer',
+  description = "Dans FairEmail : supprimer en dernière action, lu ou non lu en tête dans un message ouvert, envoyer, annuler la suppression, annonces raccourcies et boutons renommés.",
+  minApiVersion = 6,
+  testedApiVersion = 6,
+  apps = { 'eu.faircode.email' },
+  permissions = { 'screen', 'actions', 'speech', 'input' },
+  rules = {
+    -- FairEmail donne à ces boutons un nom faux, ou aucun nom.
+    { match = { id = 'button', contentDescription = 'Modifier la taille du texte' },
+      activity = 'ActivityCompose', label = 'Chiffrer' },
+    { match = { id = 'ibMore', className = 'ImageButton' },
+      activity = 'ActivityCompose', label = "Afficher les autres options d'envoi" },
+  },
+}
+
+-- ===== Outils =====
+local function essayer(f, ...)
+  local ok, r = pcall(f, ...)
+  if ok then return r end
+  sf.log.debug('erreur : ' .. tostring(r))
+  return nil
+end
+local function trouver(q) return essayer(sf.screen.find, q) end
+local function dire(t) essayer(sf.speak, t, { interrupt = true }) end
+local function id_court(item) return (item and item.id or ''):match('[^/]*$') end
+
+-- ===== Actions posées par FairEmail sur un message =====
+local LU = { 'Marquer comme lu', 'Marquer comme non lu', 'Mark read', 'Mark unread' }
+local DEPLIER = { 'Déplier', 'Replier', 'Expand', 'Collapse' }
+local REPONDRE = { 'Répondre', 'Reply' }
+local PLUS = { "Plus d'options", 'More options' }
+local SUPPRIMER = { 'Supprimer', 'Trash' }
+local SUPPRIMER_SELECTION = { 'Supprimer la sélection', 'Trash selection' }
+
+-- Nom de la première action de la ligne qui figure dans la liste donnée.
+local function action_de(ligne, noms)
+  for _, a in ipairs(ligne.actions or {}) do
+    for _, nom in ipairs(noms) do
+      if a.label == nom then return nom end
+    end
+  end
+  return nil
+end
+
+-- Le message qui porte l'élément : lui-même ou l'un de ceux qui l'entourent.
+-- Les dossiers et les pièces jointes ont le même identifiant, mais pas ces actions.
+local function ligne_de(item)
+  local courant = item
+  for _ = 1, 8 do
+    if not courant then return nil end
+    if id_court(courant) == 'clItem' and action_de(courant, LU) then return courant end
+    courant = courant:parent()
+  end
+  return nil
+end
+
+-- La liste a pu bouger depuis l'ouverture du menu : on ne garde que le même message.
+local function retrouver(ligne, description)
+  local fraiche = essayer(ligne.refresh, ligne)
+  if fraiche and fraiche.contentDescription == description then return fraiche end
+  if not description or description == '' then return nil end
+  local trouvees = essayer(sf.screen.findAll, { id = 'clItem', contentDescription = description }, 2)
+  if trouvees and #trouvees == 1 then return trouvees[1] end
+  return nil
+end
+
+local function executer(ligne, description, nom)
+  local fraiche = retrouver(ligne, description)
+  if not fraiche then dire('Message non identifié, action annulée') return end
+  if not action_de(fraiche, { nom }) then dire(nom .. ', non disponible') return end
+  if not essayer(fraiche.perform, fraiche, nom) then dire(nom .. ', échec') end
+end
+
+-- ===== Envoi et annulation =====
+-- Appuie seulement sur Envoyer : la fenêtre d'envoi reste à valider par toi.
+local function envoyer()
+  local bouton = trouver({ id = 'action_send' }) or trouver({ id = 'menu_send' })
+  if not bouton then dire('Bouton Envoyer introuvable') return end
+  if not essayer(bouton.click, bouton) then dire('Envoyer, échec') end
+end
+
+local function annuler()
+  local bouton = trouver({ id = 'snackbar_action' })
+  if bouton and essayer(bouton.click, bouton) then
+    dire('Suppression annulée')
+  else
+    dire("Il n'est plus possible d'annuler")
+  end
+end
+
+-- ===== État de l'écran =====
+-- Le menu Actions n'a que 50 millisecondes pour répondre : on regarde l'écran à l'avance.
+local etat = { redaction = false, conversation = false, annuler = false }
+
+local function actualiser()
+  etat.redaction = trouver({ id = 'etBody' }) ~= nil or trouver({ id = 'action_send' }) ~= nil
+  etat.conversation = not etat.redaction
+    and (trouver({ id = 'fabReply' }) ~= nil or trouver({ id = 'action_delete' }) ~= nil)
+  etat.annuler = trouver({ id = 'snackbar_action' }) ~= nil
+end
+
+sf.onContentChange(actualiser)
+sf.onWindowChange(actualiser)
+sf.onAppEnter(actualiser)
+
+-- ===== Menu Actions =====
+-- Les actions « en tête » passent avant celles de FairEmail, les autres après.
+-- La dernière du menu correspond au premier balayage vers le haut.
+sf.onActions(function(item)
+  local liste = {}
+  local function ajouter(titre, en_tete, fn)
+    liste[#liste + 1] = {
+      title = titre,
+      first = en_tete,
+      run = function()
+        sf.sleep(300) -- laisse le menu se fermer
+        fn()
+      end,
+    }
+  end
+
+  if etat.redaction then
+    ajouter('Envoyer le message', true, envoyer)
+    return liste
+  end
+
+  local ligne = item and ligne_de(item)
+  local description = ligne and ligne.contentDescription
+  local function sur_message(nom, en_tete)
+    if nom then
+      ajouter(nom, en_tete, function() executer(ligne, description, nom) end)
+    end
+  end
+
+  if ligne then
+    -- Sur un bouton ou le texte d'un message ouvert, FairEmail ne propose rien.
+    local interieur = item ~= ligne
+    local ouvert = etat.conversation or action_de(ligne, DEPLIER) ~= nil
+    -- Dans la liste, « Marquer comme lu » de FairEmail est déjà en première place.
+    if ouvert or interieur then sur_message(action_de(ligne, LU), true) end
+    if interieur then
+      sur_message(action_de(ligne, REPONDRE), true)
+      sur_message(action_de(ligne, PLUS), true)
+    end
+  end
+
+  if etat.annuler then ajouter('Annuler la suppression', false, annuler) end
+
+  -- Toujours en dernier.
+  if ligne then
+    sur_message(action_de(ligne, SUPPRIMER_SELECTION) or action_de(ligne, SUPPRIMER), false)
+  end
+
+  if #liste > 0 then return liste end
+  return nil
+end)
+
+-- ===== Annonces =====
+-- Un message lu ne dit plus « Lu » ; « Non lu » reste annoncé.
+sf.onFocus(function(item, texte)
+  if not item or not texte then return end
+  if id_court(item) == 'clItem' then
+    local d = item.contentDescription or ''
+    if d:find('^Lu, ') or d:find('^Sélectionné, Lu, ') then
+      local debut, fin = texte:find('Lu, ', 1, true)
+      if debut then return texte:sub(1, debut - 1) .. texte:sub(fin + 1) end
+    end
+  elseif etat.redaction and not item.id
+    and (item.contentDescription or '') == '' and (item.text or '') == ''
+    and (item.className or ''):find('ImageButton$')
+    and item.bounds and item.bounds.top < 400 then
+    -- Bouton sans nom de la barre du haut, dans la rédaction.
+    return 'Taille du texte, ' .. texte
+  end
+end)

@@ -1,0 +1,657 @@
+-- Messages WhatsApp, en français.
+-- D'après le script de Aaron Hewitt (github.com/aaron-gh/sandfly-scripts), sous licence Apache 2.0 (voir LICENCE-Apache-2.0.txt).
+-- Modifications : textes en français, ajout des libellés français de WhatsApp
+-- (non vérifiés sur un téléphone) à côté des libellés anglais.
+
+local manifest = {
+  id = 'whatsapp-messages-fr',
+  name = 'WhatsApp : lecture des messages',
+  version = '3.6',
+  author = 'Aaron Hewitt',
+  minApiVersion = 2,
+  testedApiVersion = 2,
+  description = 'Lit chaque message d\'une discussion en un seul élément : expéditeur, contenu, message cité et heure. Les boutons du message passent dans le menu Actions.',
+  apps = {
+    { package = 'com.whatsapp', activity = 'Conversation' },
+    { package = 'com.whatsapp', activity = 'HomeActivity' },
+    { package = 'com.whatsapp.w4b', activity = 'Conversation' },
+    { package = 'com.whatsapp.w4b', activity = 'HomeActivity' },
+  },
+  permissions = { 'screen', 'actions', 'speech', 'input' },
+  settings = { { key = 'expandLong', type = 'switch', title = 'Déplier les messages longs', default = true } },
+  rules = {
+    { match = { parentId = 'list', className = 'ViewGroup' }, group = true, activity = 'Conversation' },
+    -- A double tap on a photo message opens the photo, not the row.
+    { id = 'conversation_row_image', activate = { id = 'image' }, activity = 'Conversation' },
+    {
+      match = { clickable = true, inside = { parentId = 'list', className = 'ViewGroup' } },
+      hide = 'all',
+      activity = 'Conversation',
+    },
+    {
+      match = { className = 'SeekBar', inside = { parentId = 'list', className = 'ViewGroup' } },
+      hide = true,
+      silence = true,
+      activity = 'Conversation',
+    },
+    -- A voice message's time, which counts up each second while it plays.
+    {
+      match = { id = 'description', inside = { parentId = 'list', className = 'ViewGroup' } },
+      silence = true,
+      activity = 'Conversation',
+    },
+    -- The photo of each chat in the chats list and the Communities tab. It is in the chat's
+    -- Actions menu instead.
+    { match = { id = 'contact_selector', parentId = 'contact_row_container' }, hide = 'all', activity = 'HomeActivity' },
+    { match = { id = 'contact_photo', parentId = 'contact_row_container' }, hide = true, activity = 'HomeActivity' },
+  },
+}
+
+local TEXTES = {
+  ['Download'] = 'Télécharger',
+  ['Go to replied message'] = 'Aller au message cité',
+  ['Open link'] = 'Ouvrir le lien',
+  ['Open photo'] = 'Ouvrir la photo',
+  ['View profile'] = 'Voir le profil',
+  ['View reactions'] = 'Voir les réactions',
+  ['Vote'] = 'Voter',
+  ['You'] = 'Vous',
+  ['document'] = 'document',
+  ['edited'] = 'modifié',
+  ['elapsed'] = 'écoulées',
+  ['in reply to'] = 'en réponse à',
+  ['photo'] = 'photo',
+  ['poll'] = 'sondage',
+  ['reactions'] = 'réactions',
+  ['selected'] = 'sélectionné',
+  ['video link'] = 'lien vidéo',
+  ['link'] = 'lien',
+}
+local function tr(texte) return TEXTES[texte] or texte end
+
+-- A message row is read with one search, which gives the row and everything in it, so that the
+-- rest of the script looks things up in the script instead of asking WhatsApp again. Every call
+-- to the app takes time, more than the 30 milliseconds SandFly waits for onFocus, so the row is
+-- read after onFocus returns and said when it is ready.
+local MAX_ROW_ITEMS = 200
+local MAX_BUTTONS = 24
+local MAX_OPTIONS = 20
+local MAX_REACTIONS = 8
+local MAX_NOTICES = 5
+local LABEL_DEPTH = 3
+local MAX_BUBBLE_ITEMS = 60
+local MAX_BUBBLE_TEXTS = 6
+
+local function present(text)
+  if text ~= nil and text ~= '' then
+    return text
+  end
+end
+
+-- Joins the parts that aren't nil, false or empty.
+local function join(parts, separator)
+  local kept = {}
+  for i = 1, parts.n or #parts do
+    local part = parts[i]
+    if part and part ~= '' then
+      kept[#kept + 1] = part
+    end
+  end
+  return table.concat(kept, separator)
+end
+
+local function short_id(item)
+  return (item.id or ''):match('[^/]*$')
+end
+
+-- Removes the direction marks WhatsApp adds, U+200B to U+200F, U+202A to U+202E and U+2066 to
+-- U+2069, and the "~" before a name the contact list doesn't have.
+local function clean(text)
+  text = (text or ''):gsub('\226\128[\139-\143\170-\174]', '')
+  text = text:gsub('\226\129[\166-\169]', '')
+  -- The narrow no-break space after the "~", U+202F.
+  text = text:gsub('\226\128\175', ' ')
+  text = text:match('^%s*(.-)%s*$')
+  text = text:gsub('^~%s*', '')
+  return (text:match('^%s*(.-)%s*$'))
+end
+
+-- Gives the list of messages that the row is in, or nil if the item isn't a message row.
+local function list_of(item)
+  if short_id(item):sub(1, 17) ~= 'conversation_row_' then
+    return nil
+  end
+  local parent = item:parent()
+  if parent and (parent.id or ''):sub(-5) == '/list' then
+    return parent
+  end
+end
+
+-- The row and everything in it, by short id.
+local function read_row(row, list)
+  local items = row:findAll({}, MAX_ROW_ITEMS)
+  local by_id = {}
+  for _, item in ipairs(items) do
+    local id = short_id(item)
+    if id ~= '' then
+      local found = by_id[id]
+      if not found then
+        found = {}
+        by_id[id] = found
+      end
+      found[#found + 1] = item
+    end
+  end
+  return { node = row, list = list, items = items, by_id = by_id }
+end
+
+local function first(r, id)
+  local found = r.by_id[id]
+  return found and found[1]
+end
+
+local function all_of(r, id, limit)
+  local found = r.by_id[id] or {}
+  local result = {}
+  for i = 1, math.min(#found, limit) do
+    result[i] = found[i]
+  end
+  return result
+end
+
+local function text_in(r, id)
+  local found = first(r, id)
+  return found and clean(found.text) or ''
+end
+
+local function main_of(r)
+  return first(r, 'main_layout') or first(r, 'polls_main_layout')
+end
+
+-- Sent messages have a delivery status and sit against the right edge.
+local function is_outgoing(r)
+  if first(r, 'status') then
+    return true
+  end
+  local main = main_of(r)
+  local row = r.node
+  return main ~= nil and row.bounds.right - main.bounds.right < main.bounds.left - row.bounds.left
+end
+
+-- Whether the chat is a group, and the contact's name if not, kept for each chat.
+local chats = {}
+
+-- In a chat with one person, the messages from them have no name and no picture.
+local function contact_name(list)
+  if not list then
+    return ''
+  end
+  local chat = chats[list.handle]
+  if not chat then
+    local is_group = false
+    for _, id in ipairs({ 'name_in_group_tv', 'group_profile_pic', 'group_profile_initials' }) do
+      if list:find(id) then
+        is_group = true
+        break
+      end
+    end
+    local title = not is_group and sf.screen.find('conversation_contact_name') or nil
+    chat = { name = title and clean(title.text) or '' }
+    chats[list.handle] = chat
+  end
+  return chat.name
+end
+
+-- Splits "54 seconds, 09:11, played" into the body, the time and what follows the time.
+local function split_time(rest)
+  local init = 1
+  while true do
+    local s, e, time = rest:find(',%s*(%d%d?:%d%d)', init)
+    if not s then
+      return nil
+    end
+    local tail = rest:sub(e + 1)
+    local ampm = tail:match('^%s?[aApP][mM]')
+    if ampm then
+      time = time .. ampm
+      tail = tail:sub(#ampm + 1)
+    end
+    if tail == '' then
+      return rest:sub(1, s - 1), time, nil
+    end
+    local state = tail:match('^,%s*(.*)$')
+    if state then
+      return rest:sub(1, s - 1), time, state
+    end
+    init = s + 1
+  end
+end
+
+-- "Alex Smith, voice message, 54 seconds, 09:11" has the sender first, and the time and "played"
+-- last. A sound file reads "audio message" instead, and its row also shows the file name.
+local function voice_of(r)
+  if r.voice == nil then
+    r.voice = false
+    local main = first(r, 'main_layout')
+    local description = main and main.contentDescription or ''
+    -- La première des mentions présentes, en anglais ou en français.
+    local at = nil
+    for _, mention in ipairs({ ', voice message', ', audio message', ', message vocal', ', message audio',
+                               ', Message vocal', ', Message audio' }) do
+      local trouve = description:find(mention, 1, true)
+      if trouve and (not at or trouve < at) then at = trouve end
+    end
+    if at then
+      local rest = description:sub(at + 2)
+      local file = short_id(r.node) == 'conversation_row_audio' and text_in(r, 'description') or ''
+      local body, time, state = split_time(rest)
+      r.voice = {
+        sender = clean(description:sub(1, at - 1)),
+        body = join({ body or rest, file }, ', '),
+        time = time or '',
+        state = state or '',
+      }
+    end
+  end
+  return r.voice or nil
+end
+
+-- "Poll from Alex Smith, next event.\nSelect one or more\n..."; each option reads "Name, 2 votes".
+local function poll_of(r)
+  if r.poll == nil then
+    r.poll = false
+    local main = first(r, 'polls_main_layout')
+    if main then
+      local name = text_in(r, 'poll_name')
+      local description = main.contentDescription or ''
+      local end_at = description:find(', ' .. name .. '.', 1, true)
+      local parts = { tr('poll') .. ': ' .. name, text_in(r, 'poll_type_text') }
+      for _, option in ipairs(all_of(r, 'poll_option_main_layout', MAX_OPTIONS)) do
+        local label = clean(option.contentDescription)
+        parts[#parts + 1] = option.checked and (tr('selected') .. ' ' .. label) or label
+      end
+      local prefix = 'Poll from '
+      if description:find('Sondage de ', 1, true) == 1 then prefix = 'Sondage de ' end
+      r.poll = {
+        sender = description:sub(1, #prefix) == prefix and end_at
+            and clean(description:sub(#prefix + 1, end_at - 1)) or '',
+        body = join(parts, '. '),
+      }
+    end
+  end
+  return r.poll or nil
+end
+
+-- A message from the same sender as the one before it has no name of its own.
+local function sender_of(r, depth)
+  depth = depth or 3
+  local named = text_in(r, 'name_in_group_tv')
+  if named ~= '' then
+    return named
+  end
+  local known = (voice_of(r) or poll_of(r) or {}).sender
+  if present(known) then
+    return known
+  end
+  if is_outgoing(r) then
+    return tr('You')
+  end
+  if depth > 0 and r.list then
+    local rows = r.rows or r.list:children()
+    for i, sibling in ipairs(rows) do
+      if sibling == r.node then
+        local previous = i > 1 and rows[i - 1] or nil
+        if previous then
+          local p = read_row(previous, r.list)
+          p.rows = rows
+          if not is_outgoing(p) then
+            local name = present(sender_of(p, depth - 1))
+            if name then
+              return name
+            end
+          end
+        end
+        break
+      end
+    end
+  end
+  return contact_name(r.list)
+end
+
+-- "Voice message, 2 minutes, 33 seconds elapsed"; "0 seconds elapsed" before it has played.
+local function elapsed_of(r)
+  local seek_bar = first(r, 'audio_seekbar')
+  local elapsed = seek_bar and (seek_bar.contentDescription or ''):match('^Voice message, (.*) elapsed$')
+    or seek_bar and (seek_bar.contentDescription or ''):match('^Message vocal, (.-) écoulé[es]*$')
+  if elapsed and elapsed ~= '0 seconds' and elapsed ~= '0 seconde' then
+    return elapsed .. ' ' .. tr('elapsed')
+  end
+  return ''
+end
+
+local function label_of(item, depth)
+  depth = depth or LABEL_DEPTH
+  local own = clean(present(item.contentDescription) or item.text)
+  if own ~= '' or depth == 0 then
+    return own
+  end
+  for _, child in ipairs(item:children()) do
+    local label = label_of(child, depth - 1)
+    if label ~= '' then
+      return label
+    end
+  end
+  return ''
+end
+
+local function document_of(r)
+  if short_id(r.node) ~= 'conversation_row_document' then
+    return ''
+  end
+  local content = first(r, 'content')
+  local label = content and label_of(content) or ''
+  return label ~= '' and (tr('document') .. ': ' .. label) or tr('document')
+end
+
+-- "Enlarge photo", or "Photo 331 kB" before it is downloaded.
+local function photo_of(r)
+  if short_id(r.node) ~= 'conversation_row_image' then
+    return ''
+  end
+  local image = first(r, 'image')
+  local label = clean(image and image.contentDescription)
+  if label == '' or label:lower() == 'enlarge photo' or label:lower() == 'agrandir la photo' then
+    return tr('photo')
+  end
+  if label:sub(1, 5):lower() == 'photo' then
+    return tr('photo') .. label:sub(6)
+  end
+  return label
+end
+
+-- The quote's frame and holder have no text of their own, so Android leaves them out of what a
+-- screen reader sees; only the quote's title and text are there.
+local function reply_of(r)
+  local author = text_in(r, 'quoted_title')
+  local quoted = text_in(r, 'quoted_text')
+  if author == '' and quoted == '' then
+    return ''
+  end
+  return join({ (tr('in reply to') .. ' ' .. author):match('^%s*(.-)%s*$'), quoted }, ': ')
+end
+
+-- A link's preview repeats the link; only a title that isn't the address is worth saying, unless
+-- the message is only the link, which WhatsApp then shows as the preview alone.
+local function preview_of(r, alone)
+  local title = text_in(r, 'title')
+  local is_address = title:find('^https?://') or title:find('^www%.')
+  local named
+  if title ~= '' and not is_address then
+    named = title
+  elseif alone then
+    named = present(text_in(r, 'url')) or title
+  end
+  if not present(named) then
+    return ''
+  end
+  return tr(first(r, 'play_button') and 'video link' or 'link') .. ': ' .. named
+end
+
+-- The time and status are said on their own, so a message of a kind not handled above is read
+-- from the rest of the text in its bubble.
+local SKIP_IDS = {
+  date = true, status = true, name_in_group_tv = true, secondary_name_in_group_tv = true,
+  conversation_row_date_divider = true, group_profile_initials = true,
+}
+local function bubble_text_of(r)
+  -- A text message's bubble has nothing to say of its own, so screen readers don't see it.
+  local main = main_of(r) or r.node
+  local texts, seen = {}, {}
+  for _, item in ipairs(main:findAll({}, MAX_BUBBLE_ITEMS)) do
+    if #texts >= MAX_BUBBLE_TEXTS then
+      break
+    end
+    if not SKIP_IDS[short_id(item)] then
+      local own = clean(present(item.contentDescription) or item.text)
+      if own ~= '' and not seen[own] then
+        seen[own] = true
+        texts[#texts + 1] = own
+      end
+    end
+  end
+  return table.concat(texts, ', ')
+end
+
+local function reactions_of(r)
+  local reactions = {}
+  for _, reaction in ipairs(all_of(r, 'reaction_bubble_emoji_text', MAX_REACTIONS)) do
+    reactions[#reactions + 1] = clean(reaction.text)
+  end
+  if #reactions == 0 then
+    return ''
+  end
+  return tr('reactions') .. ' ' .. table.concat(reactions, ' ')
+end
+
+local function describe(r)
+  local voice = voice_of(r)
+  local poll = not voice and poll_of(r) or nil
+  local body
+  if voice then
+    body = voice.body
+  elseif poll then
+    body = poll.body
+  else
+    local text = present(text_in(r, 'message_text')) or text_in(r, 'caption')
+    body = join({ present(document_of(r)) or photo_of(r), text }, ', ')
+  end
+  local notices = {}
+  for _, info in ipairs(all_of(r, 'info', MAX_NOTICES)) do
+    notices[#notices + 1] = clean(info.text)
+  end
+  local preview = preview_of(r, body == '')
+  local other = (body == '' and preview == '') and bubble_text_of(r) or ''
+  if body == '' and preview == '' and other == '' then
+    return #notices > 0 and table.concat(notices, ', ') or nil
+  end
+  local status = first(r, 'status')
+  local time = voice and voice.time or text_in(r, 'date')
+  local state = voice and present(voice.state) or (status and status.contentDescription)
+  local parts = table.pack(
+    sender_of(r),
+    present(body) or present(preview) or other,
+    voice and elapsed_of(r),
+    first(r, 'edit_label') and tr('edited'),
+    body ~= '' and preview,
+    reply_of(r),
+    reactions_of(r),
+    join({ time, state, text_in(r, 'conversation_row_date_divider') }, ', ')
+  )
+  for _, notice in ipairs(notices) do
+    parts.n = parts.n + 1
+    parts[parts.n] = notice
+  end
+  return join(parts, ', ')
+end
+
+local LIRE_LA_SUITE = { ['Read more'] = true, ['Lire la suite'] = true }
+
+local function read_more_in(r)
+  for _, item in ipairs(r.items) do
+    if LIRE_LA_SUITE[item.contentDescription or ''] then
+      return item
+    end
+  end
+end
+
+local EXPAND_ATTEMPTS = 4
+local EXPAND_DELAY = 250
+
+-- Each focus is counted, so that a row read after focus moved on isn't said.
+local focus_count = 0
+
+-- WhatsApp cuts a long message off in the screen's text, so open it and say the whole message.
+local function expand(row, list, read_more, count)
+  read_more:click()
+  local current = row
+  for _ = 1, EXPAND_ATTEMPTS do
+    sf.sleep(EXPAND_DELAY)
+    current = current:refresh() or current
+    if not current:find({ contentDescription = 'Read more' })
+      and not current:find({ contentDescription = 'Lire la suite' }) then
+      break
+    end
+  end
+  local text = describe(read_row(current, list))
+  if text and count == focus_count then
+    sf.speak(text, { interrupt = true })
+  end
+end
+
+local expand_long = sf.settings.get('expandLong') ~= false
+sf.onSettingChange(function(key, value)
+  if key == 'expandLong' then
+    expand_long = value ~= false
+  end
+end)
+
+sf.onWindowChange(function()
+  chats = {}
+end)
+
+-- Reads the focused row and says it, or what SandFly would have said, [fallback], if it isn't a
+-- message.
+local function say_row(item, fallback, count)
+  local list = list_of(item)
+  local r = list and read_row(item, list)
+  local read_more = r and expand_long and read_more_in(r)
+  if read_more then
+    expand(item, list, read_more, count)
+    return
+  end
+  local text = r and describe(r) or fallback
+  if count == focus_count and present(text) then
+    sf.speak(text, { interrupt = true })
+  end
+end
+
+sf.onFocus(function(item, text)
+  focus_count = focus_count + 1
+  -- Only the id is looked at here, which needs no call to WhatsApp.
+  if short_id(item):sub(1, 17) ~= 'conversation_row_' then
+    return
+  end
+  -- sf.run would start reading at once, inside onFocus's time, and SandFly turns the script off
+  -- when it runs out of time again and again. A timer reads the row once onFocus has returned.
+  sf.setTimeout(say_row, 0, item, text, focus_count)
+  return false
+end)
+
+local SKIPPED_BUTTONS = {
+  name_in_group = true, contact_photo_view = true, url_layout = true, poll_option_vote_checkbox = true,
+  info = true,
+}
+
+-- downloading is true while the row has a Download button, so its photo isn't there yet.
+local function title_of(button, downloading)
+  local id = short_id(button)
+  if id == 'bubble_quoted_message_frame' then
+    return tr('Go to replied message')
+  elseif id == 'reactions_bubble_layout' then
+    return tr('View reactions')
+  elseif id == 'link_preview_frame' then
+    return tr('Open link')
+  elseif id == 'poll_option_main_layout' then
+    return tr('Vote') .. ': ' .. label_of(button)
+  elseif id == 'image' then
+    return downloading and '' or tr('Open photo')
+  elseif id == 'polls_main_layout' then
+    local label = label_of(button)
+    return (label:lower() == 'enlarge photo' or label:lower() == 'agrandir la photo') and label or ''
+  elseif id == 'control_btn' then
+    return (button.className or ''):sub(-11) == 'ImageButton' and label_of(button) or tr('Download')
+  elseif SKIPPED_BUTTONS[id] then
+    return ''
+  end
+  local label = label_of(button)
+  return label:find('^https?://') and tr('Open link') or label
+end
+
+-- The label of an item's click action, where the app gave it one, such as "view profile".
+local ACTION_CLICK = 16
+local function click_label(item)
+  for _, action in ipairs(item.actions or {}) do
+    if action.id == ACTION_CLICK and action.label ~= 'click' then
+      return (clean(action.label):gsub('^%l', string.upper))
+    end
+  end
+  return ''
+end
+
+local MAX_CHAT_ITEMS = 20
+
+-- A chat in the chats list, whose photo, hidden by the rules, opens the contact's or group's
+-- profile. The action has the name WhatsApp gives the photo, in WhatsApp's language. A community's
+-- photo can't be clicked itself; the frame around it can.
+local function chat_actions(row)
+  local photo, frame
+  for _, item in ipairs(row:findAll({}, MAX_CHAT_ITEMS)) do
+    local id = short_id(item)
+    if id == 'contact_photo' or id == 'parent_stack_photo' then
+      photo = photo or item
+    elseif id == 'contact_selector' then
+      frame = frame or item
+    end
+  end
+  local target = photo and photo.clickable and photo or frame
+  if not target then
+    return
+  end
+  local title = present(click_label(target))
+    or (photo and (present(click_label(photo)) or present(clean(photo.contentDescription))))
+    or tr('View profile')
+  return {
+    {
+      title = title,
+      run = function()
+        if not target:click() then
+          target:tap()
+        end
+      end,
+    },
+  }
+end
+
+sf.onActions(function(item)
+  if short_id(item) == 'contact_row_container' then
+    return chat_actions(item)
+  end
+  if not list_of(item) then
+    return
+  end
+  local actions, titles = {}, {}
+  local buttons = item:findAll({ clickable = true }, MAX_BUTTONS)
+  local downloading = false
+  for _, button in ipairs(buttons) do
+    if short_id(button) == 'control_btn' and (button.className or ''):sub(-11) ~= 'ImageButton' then
+      downloading = true
+    end
+  end
+  for _, button in ipairs(buttons) do
+    if button ~= item and not button:find('group_profile_initials') and not button:find('group_profile_pic') then
+      local title = title_of(button, downloading)
+      if title ~= '' and not titles[title] then
+        titles[title] = true
+        actions[#actions + 1] = {
+          title = title,
+          run = function()
+            if not button:click() then
+              button:tap()
+            end
+          end,
+        }
+      end
+    end
+  end
+  return actions
+end)

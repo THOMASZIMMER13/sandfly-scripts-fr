@@ -1,0 +1,13 @@
+[
+  { "source": "../mes-scripts-fr/aquamail.lua", "publie": "thomas.aquamail-fr.lua" },
+  { "source": "../mes-scripts-fr/thunderbird.lua", "publie": "thomas.thunderbird-fr.lua" },
+  { "source": "../mes-scripts-fr/fairemail.lua", "publie": "thomas.fairemail-fr.lua" },
+  { "source": "../mes-scripts-fr/facebook.lua", "publie": "thomas.facebook-fr.lua" },
+  { "source": "../mes-scripts-fr/google-messages.lua", "publie": "thomas.google-messages-fr.lua" },
+  { "source": "../mes-scripts-fr/telephone-google.lua", "publie": "thomas.telephone-google-fr.lua" },
+  { "source": "../mes-scripts-fr/fermer-notifications.lua", "publie": "thomas.fermer-notifications-fr.lua" },
+  { "source": "../mes-scripts-fr/dump-ecran.lua", "publie": "thomas.dump-ecran.lua" },
+  { "source": "../communaute-fr/whatsapp-messages.lua", "publie": "whatsapp-messages-fr.lua" },
+  { "source": "../communaute-fr/youtube-actions.lua", "publie": "youtube-actions-fr.lua" },
+  { "source": "../communaute-fr/dictee-clavier.lua", "publie": "keyboard-voice-gesture-fr.lua" }
+]
