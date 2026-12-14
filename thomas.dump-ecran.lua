@@ -6,7 +6,7 @@
 local manifest = {
   id = 'thomas.dump-ecran',
   name = "Dump de l'écran",
-  version = '1.0',
+  version = '1.1',
   author = 'Thomas Zimmer',
   description = "Enregistre l'arborescence de l'écran affiché dans un nouveau fichier, dans le dossier Téléchargements/dumps.",
   minApiVersion = 6,
@@ -24,8 +24,19 @@ local function dire(texte) sf.speak(texte, { interrupt = true }) end
 -- Texte de l'arborescence, ou nil s'il n'y a pas de fenêtre à lire.
 -- ItemInspector est la partie de SandFly qui sert à « Copier l'arborescence de l'écran ».
 local function lire_arborescence()
-  local service = java.import('com.google.android.accessibility.talkback.TalkBackService'):getInstance()
-  local inspecteur = java.import('com.google.android.accessibility.talkback.scripting.ItemInspector')
+  -- SandFly a renomme ses classes internes : on essaie les noms actuels, puis les anciens.
+  local function essayer(...)
+    for _, nom in ipairs({...}) do
+      local ok, classe = pcall(java.import, nom)
+      if ok and classe ~= nil then return classe end
+    end
+    error('classe introuvable : ' .. tostring((...)))
+  end
+  local classe_service = essayer('io.github.aaron_gh.sandfly.screenreader.SandFlyService',
+    'com.google.android.accessibility.talkback.TalkBackService')
+  local service = classe_service:getInstance()
+  local inspecteur = essayer('io.github.aaron_gh.sandfly.screenreader.scripting.ItemInspector',
+    'com.google.android.accessibility.talkback.scripting.ItemInspector')
   local resultat = inspecteur:screenTree(service, nil)
   if resultat == nil then return nil end
   return inspecteur:treeText(resultat:getFirst())
