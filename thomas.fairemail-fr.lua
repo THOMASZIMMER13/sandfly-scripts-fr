@@ -7,7 +7,7 @@
 local manifest = {
   id = 'thomas.fairemail-fr',
   name = 'FairEmail : actions',
-  version = '1.4',
+  version = '1.5',
   author = 'Thomas Zimmer',
   description = "Dans FairEmail : supprimer en dernière action, lu ou non lu en tête dans un message ouvert, envoyer, annuler la suppression, annonces raccourcies et boutons renommés, liste des dossiers en un seul arrêt par dossier, et dans le texte d'un mail, balayage droite ou gauche = paragraphe suivant ou précédent.",
   minApiVersion = 6,
@@ -166,11 +166,20 @@ end
 -- Le menu Actions n'a que 50 millisecondes pour répondre : on regarde l'écran à l'avance.
 local etat = { redaction = false, conversation = false, annuler = false }
 
+-- Tout est cherché en un seul parcours de l'écran : pendant un parcours, SandFly fait
+-- attendre les balayages.
+local REPERES = {
+  matches = '^(etBody|action_send|fabReply|action_delete|snackbar_action)$', field = 'id',
+}
+
 local function actualiser()
-  etat.redaction = trouver({ id = 'etBody' }) ~= nil or trouver({ id = 'action_send' }) ~= nil
-  etat.conversation = not etat.redaction
-    and (trouver({ id = 'fabReply' }) ~= nil or trouver({ id = 'action_delete' }) ~= nil)
-  etat.annuler = trouver({ id = 'snackbar_action' }) ~= nil
+  local trouves = essayer(sf.screen.findAll, REPERES, 20)
+  if not trouves then return end
+  local vu = {}
+  for _, item in ipairs(trouves) do vu[id_court(item)] = true end
+  etat.redaction = (vu.etBody or vu.action_send) == true
+  etat.conversation = not etat.redaction and (vu.fabReply or vu.action_delete) == true
+  etat.annuler = vu.snackbar_action == true
 end
 
 sf.onContentChange(actualiser)
