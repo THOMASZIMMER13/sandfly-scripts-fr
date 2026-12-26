@@ -7,13 +7,17 @@
 local manifest = {
   id = 'thomas.fairemail-fr',
   name = 'FairEmail : actions',
-  version = '1.3',
+  version = '1.4',
   author = 'Thomas Zimmer',
-  description = "Dans FairEmail : supprimer en dernière action, lu ou non lu en tête dans un message ouvert, envoyer, annuler la suppression, annonces raccourcies et boutons renommés, liste des dossiers en un seul arrêt par dossier.",
+  description = "Dans FairEmail : supprimer en dernière action, lu ou non lu en tête dans un message ouvert, envoyer, annuler la suppression, annonces raccourcies et boutons renommés, liste des dossiers en un seul arrêt par dossier, et dans le texte d'un mail, balayage droite ou gauche = paragraphe suivant ou précédent.",
   minApiVersion = 6,
   testedApiVersion = 6,
   apps = { 'eu.faircode.email' },
   permissions = { 'screen', 'actions', 'speech', 'input' },
+  commands = {
+    { id = 'para_suivant', title = 'Paragraphe suivant dans le mail', gesture = 'swipeRight' },
+    { id = 'para_precedent', title = 'Paragraphe précédent dans le mail', gesture = 'swipeLeft' },
+  },
   rules = {
     -- FairEmail donne à ces boutons un nom faux, ou aucun nom.
     { match = { id = 'button', contentDescription = 'Modifier la taille du texte' },
@@ -172,6 +176,30 @@ end
 sf.onContentChange(actualiser)
 sf.onWindowChange(actualiser)
 sf.onAppEnter(actualiser)
+
+-- ===== Se promener dans le texte d'un mail =====
+-- Le corps d'un mail est un seul bloc de texte (tvBody). Quand le focus y est, un balayage
+-- vers la droite ou la gauche passe au paragraphe suivant ou précédent. Au bout du texte,
+-- ou partout ailleurs, le balayage fait ce qu'il fait d'habitude.
+local function corps(ev)
+  local n = ev and ev.node
+  if n and id_court(n) == 'tvBody' then return n end
+  return nil
+end
+
+local function aller(ev, sens, commande)
+  local n = corps(ev)
+  if not n then return false end -- avant toute attente : SandFly fait son geste normal
+  local ok = essayer(function() return n:moveCursor('paragraph', sens) end)
+  if ok ~= true then
+    -- plus de paragraphe : on passe à l'élément suivant ou précédent
+    essayer(sf.commands.run, commande)
+  end
+end
+
+sf.onCommand('para_suivant', function(ev) return aller(ev, 'next', 'NEXT') end)
+sf.onCommand('para_precedent', function(ev) return aller(ev, 'previous', 'PREVIOUS') end)
+
 
 -- ===== Menu Actions =====
 -- Les actions « en tête » passent avant celles de FairEmail, les autres après.
